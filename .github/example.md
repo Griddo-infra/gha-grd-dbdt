@@ -149,7 +149,7 @@ jobs:
           aws-region: ${{ github.event.inputs.region_aws }}
 
       - name: Preparar red del Origen
-        uses: Griddo-infra/gha-grd-dbdt@v0.7
+        uses: Griddo-infra/gha-grd-dbdt@v0.8
         with:
           mode: preparar_red
           network_scope: ${{ env.ORIGEN_SCOPE }}
@@ -190,7 +190,7 @@ jobs:
           aws-region: ${{ github.event.inputs.region_aws }}
 
       - name: Preparar red del Destino
-        uses: Griddo-infra/gha-grd-dbdt@v0.7
+        uses: Griddo-infra/gha-grd-dbdt@v0.8
         with:
           mode: preparar_red
           network_scope: ${{ env.DESTINO_SCOPE }}
@@ -242,7 +242,7 @@ jobs:
 
       - name: Volcado RDS
         id: dump
-        uses: Griddo-infra/gha-grd-dbdt@v0.7
+        uses: Griddo-infra/gha-grd-dbdt@v0.8
         with:
           mode: extraer
           secret_origin: ${{ env.ORIGEN_SECRET }}
@@ -310,7 +310,7 @@ jobs:
         run: echo "presigned_url=$(cat url_prefirmada.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Restauración RDS
-        uses: Griddo-infra/gha-grd-dbdt@v0.7
+        uses: Griddo-infra/gha-grd-dbdt@v0.8
         with:
           mode: restaurar
           secret_dest: ${{ env.DESTINO_SECRET }}
@@ -354,7 +354,7 @@ jobs:
           aws-region: ${{ github.event.inputs.region_aws }}
 
       - name: Limpiar red del Origen
-        uses: Griddo-infra/gha-grd-dbdt@v0.7
+        uses: Griddo-infra/gha-grd-dbdt@v0.8
         with:
           mode: limpiar_red
           network_scope: ${{ env.ORIGEN_SCOPE }}
@@ -395,7 +395,7 @@ jobs:
           aws-region: ${{ github.event.inputs.region_aws }}
 
       - name: Limpiar red del Destino
-        uses: Griddo-infra/gha-grd-dbdt@v0.7
+        uses: Griddo-infra/gha-grd-dbdt@v0.8
         with:
           mode: limpiar_red
           network_scope: ${{ env.DESTINO_SCOPE }}

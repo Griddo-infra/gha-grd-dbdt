@@ -6,6 +6,8 @@ El formato sigue [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
 ### Added
 
 - Soporte de RDS/Aurora **PostgreSQL** en los modos `extraer` y `restaurar`, junto al MySQL/MariaDB existente. El motor se lee del secreto: nuevo campo opcional `engine` (sin él se asume `mysql`, por lo que los secretos existentes siguen funcionando sin cambios). Valores aceptados, sin distinguir mayúsculas: `mysql`, `mariadb`, `aurora-mysql` → MySQL/MariaDB; `postgres`, `postgresql`, `aurora-postgresql` → PostgreSQL; cualquier otro valor aborta. Nuevo campo opcional `port` (por defecto `3306` / `5432` según el motor). El terraform de `grd-toolbox-dbdumper` rellena ambos automáticamente a partir de la instancia RDS.
@@ -149,7 +151,8 @@ El formato sigue [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) 
 
 - Primera versión publicada de la Action: modos `extraer` y `restaurar` para volcado/restauración de RDS MySQL/MariaDB entre cuentas AWS vía Secrets Manager y S3, apertura/cierre temporal del security group de la instancia RDS, generación de URL pre-firmada y bloqueo de restauraciones contra entornos `*_pro`.
 
-[Unreleased]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.5.1...v0.6.0

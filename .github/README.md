@@ -100,7 +100,7 @@ El **cliente de base de datos** no forma parte de esa instalación base: lo inst
 Usa la tag flotante de la minor, que recibe los parches sin tener que abrir un PR por cada uno (ver «Despliegue»):
 
 ~~~yaml
-uses: Griddo-infra/gha-grd-dbdt@v0.7
+uses: Griddo-infra/gha-grd-dbdt@v0.8
 ~~~
 
 ### Ejemplo mínimo ###
@@ -116,7 +116,7 @@ Un paso de extracción, después de asumir el rol de la cuenta origen:
 
 - name: Volcado RDS
   id: dump
-  uses: Griddo-infra/gha-grd-dbdt@v0.7
+  uses: Griddo-infra/gha-grd-dbdt@v0.8
   with:
     mode: extraer
     secret_origin: ${{ secrets.SECRET_NAME_STG }}
@@ -475,4 +475,4 @@ La política de seguridad del repo está en [SECURITY.md](SECURITY.md).
 ## 👤 Autor ##
 
 - ✍️ Equipo de Infra Griddo (OJRR) - Con asistencia de Claude
-- 📅 Última actualización: Noviembre 2026
+- 📅 Última actualización: Diciembre 2026
