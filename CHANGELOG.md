@@ -6,8 +6,28 @@ El formato sigue [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+### Added
+
+- Soporte de RDS/Aurora **PostgreSQL** en los modos `extraer` y `restaurar`, junto al MySQL/MariaDB existente. El motor se lee del secreto: nuevo campo opcional `engine` (sin él se asume `mysql`, por lo que los secretos existentes siguen funcionando sin cambios). Valores aceptados, sin distinguir mayúsculas: `mysql`, `mariadb`, `aurora-mysql` → MySQL/MariaDB; `postgres`, `postgresql`, `aurora-postgresql` → PostgreSQL; cualquier otro valor aborta. Nuevo campo opcional `port` (por defecto `3306` / `5432` según el motor). El terraform de `grd-toolbox-dbdumper` rellena ambos automáticamente a partir de la instancia RDS.
+- Extracción PostgreSQL: `pg_dump` en SQL plano del **schema de la aplicación**, que es el que se llama igual que la base de datos (así lo crea la API de Griddo; si no existe, aborta), con `--no-owner --no-privileges --schema --extension='*'` (incluye los `CREATE EXTENSION`). Las tablas `revisions`, `log_alerts`, `distributor_cache` y `distributor_cache_structured_data` viajan **solo con su estructura, sin datos** (`--exclude-table-data`); `migrations` **sí viaja con datos**, a diferencia de MySQL: como la restauración reemplaza el schema entero, el historial de migraciones debe corresponder al esquema restaurado. El dump lleva dos líneas de metadatos al inicio (`-- dbdt:engine=postgres` y `-- dbdt:schema=<nombre>`).
+- Restauración PostgreSQL **atómica en una única transacción** (`psql --single-transaction` con `ON_ERROR_STOP` y `lock_timeout` de 120s): `DROP SCHEMA <destino> CASCADE` → carga del dump → `ALTER SCHEMA ... RENAME` si el schema del origen se llama distinto al de destino (p. ej. `web_pro` → `web_pre`) → reaplicación de los valores preservados. Si algo falla, el destino queda intacto. A diferencia de MySQL, el destino queda como copia exacta del schema del origen: las tablas que solo existían en el destino desaparecen.
+- Comprobaciones previas en la restauración PostgreSQL: aborta si no puede determinar el schema que trae el dump (metadato `-- dbdt:schema` o, en dumps hechos a mano, la primera sentencia `CREATE SCHEMA`) o si el destino ya tiene un schema con ese nombre cuando difiere del de destino; avisa (sin abortar) de los roles con `GRANT` sobre el schema de destino, que se pierden al recrearlo; si el destino aún no tiene el schema (base recién creada) se omiten el backup previo y la preservación de valores.
+- Verificación cruzada de motor en `restaurar`: se detecta el tipo de dump por su cabecera y se aborta, antes de conectarse a la base de datos, si el dump y el destino no son del mismo motor.
+- Cliente PostgreSQL instalado bajo demanda con la **misma versión mayor que el servidor** (`postgresql-client-NN` desde el repositorio PGDG en Ubuntu, paquetes `postgresqlNN` con `dnf`); la Action aborta si el cliente disponible es más antiguo que el servidor y avisa si es más nuevo.
+- El backup previo a la restauración (`backup_before_restore`) en PostgreSQL es un `pg_dump` completo del schema de destino (todas las tablas con sus datos), restaurable con la propia Action.
+- La preservación de valores del destino (`domain_url` por `domain_slug`; `email`/`password` de `Administrator` y de los usuarios `bot`) funciona igual en PostgreSQL.
+- `extraer` aborta pronto, antes de conectarse a la base de datos, si el secreto de origen no tiene `s3_bucket`.
+
+### Changed
+
+- La instalación del cliente de base de datos pasa de `action.yml` a `entrypoint.sh`: se instala bajo demanda según el motor del secreto y solo si falta (`mysql-client` / `mariadb105` para MySQL). El paso «Instalar Dependencias» de `action.yml` ya solo instala las utilidades base (`jq`, `gzip`, `curl`, `unzip`) y AWS CLI v2 en todos los modos.
+- `check_db_connectivity` usa el puerto del motor (`3306` / `5432`, o el `port` del secreto) en lugar de `3306` fijo: el security group del RDS debe permitir ese puerto desde el security group del runner.
+- Los logs muestran el motor y `endpoint:puerto`; los comandos MySQL pasan el puerto de forma explícita (`-P`).
+- Las tablas excluidas de la extracción se declaran en dos arrays al inicio de `entrypoint.sh` (`MYSQL_IGNORED_TABLES` y `PG_DATALESS_TABLES`). La lista de MySQL no cambia.
+
 ### Fixed
 
+- MySQL: la reaplicación de los valores preservados fallaba si alguno contenía comillas o barras invertidas (el modo batch de `mysql` re-escapaba el literal generado por `QUOTE()`), y fallaba **después** de haber restaurado el dump, dejando el destino con los `domain_url` y las credenciales del origen. Corregido extrayendo los valores con `--raw`.
 - El instalador de AWS CLI v2 se elige según la arquitectura del runner (`x86_64` o `aarch64`). Antes se descargaba siempre el de `x86_64`, que falla en runners ARM.
 
 ### Security

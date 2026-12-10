@@ -7,7 +7,7 @@ Las VPCs no tienen NAT gateway permanente, así que el workflow envuelve los job
 - `preparar_red` (runner `ubuntu-latest`, **antes** de los jobs de CodeBuild): crea el NAT efímero del scope y su ruta por defecto, para que el runner de CodeBuild pueda registrarse en GitHub.
 - `limpiar_red` (runner `ubuntu-latest`, job final con `if: always()`): destruye el NAT y libera la Elastic IP aunque los jobs anteriores fallen.
 
-En flujos multi-cuenta, el job de extracción corre en el runner de CodeBuild de la cuenta **origen** y el de restauración en el de la cuenta **destino**; cada cuenta tiene su propia pareja `preparar_red`/`limpiar_red` con su `network_scope`. La infraestructura permanente (subnet privada, route table, subnet pública del NAT, proyecto CodeBuild, security group, regla 3306, conexión CodeConnections, tags `dbdt:*`) la crea el terraform del repo `grd-toolbox-dbdumper`; la Action solo gestiona NAT + EIP + ruta.
+En flujos multi-cuenta, el job de extracción corre en el runner de CodeBuild de la cuenta **origen** y el de restauración en el de la cuenta **destino**; cada cuenta tiene su propia pareja `preparar_red`/`limpiar_red` con su `network_scope`. La infraestructura permanente (subnet privada, route table, subnet pública del NAT, proyecto CodeBuild, security group, regla del puerto de la base de datos (3306 en MySQL/MariaDB, 5432 en PostgreSQL), conexión CodeConnections, tags `dbdt:*`) la crea el terraform del repo `grd-toolbox-dbdumper`; la Action solo gestiona NAT + EIP + ruta.
 
 El `concurrency group` evita ejecuciones simultáneas que compitan por la misma red.
 
