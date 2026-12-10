@@ -9,13 +9,15 @@
 </p>
 
 GitHub Action de **Griddo** para el volcado y la restauración de bases de datos
-RDS MySQL/MariaDB entre cuentas de AWS.
+RDS MySQL/MariaDB y PostgreSQL entre cuentas de AWS.
 
 ---
 
 ## 🎯 Qué es y para qué sirve ##
 
-Esta GitHub Action permite realizar volcados y restauraciones de bases de datos **RDS MySQL/MariaDB** entre cuentas AWS mediante roles OIDC y AWS Secrets Manager, de forma segura, auditada y automatizada.
+Esta GitHub Action permite realizar volcados y restauraciones de bases de datos **RDS MySQL/MariaDB y PostgreSQL** (incluidas sus variantes Aurora) entre cuentas AWS mediante roles OIDC y AWS Secrets Manager, de forma segura, auditada y automatizada.
+
+El motor de cada base de datos **se lee de su secreto** (campo opcional `engine`; sin él se asume `mysql`, por lo que los secretos existentes siguen funcionando sin cambios). Origen y destino deben usar el **mismo motor**: un dump solo puede restaurarse sobre el motor del que salió.
 
 La Action facilita **migraciones controladas** y **copias de seguridad automatizadas** entre cuentas o entornos AWS diferentes.
 
@@ -41,7 +43,8 @@ Para una migración extremo a extremo, el workflow encadena ambos modos de base 
 
 - **Dos cuentas AWS** si planeas extraer de una y restaurar en otra.
 - **Un proyecto de AWS CodeBuild por cuenta configurado como GitHub Actions runner**, asociado a la VPC y subnets privadas del RDS y con su propio security group. Las instancias RDS son **privadas** (sin acceso público al endpoint), por lo que el runner debe tener acceso de red directo al endpoint.
-- **Regla estática en el security group del RDS** que permita el puerto 3306 desde el security group del runner de CodeBuild. La Action **no** crea, modifica ni elimina reglas de seguridad.
+- **Regla estática en el security group del RDS** que permita el puerto de la base de datos (3306 en MySQL/MariaDB, 5432 en PostgreSQL, o el `port` declarado en el secreto) desde el security group del runner de CodeBuild. La Action **no** crea, modifica ni elimina reglas de seguridad.
+- **En PostgreSQL, un usuario de base de datos que pueda recrear el schema de la aplicación**: la Action trabaja sobre el schema que se llama igual que la base de datos, y `restaurar` lo elimina y lo vuelve a crear. El usuario del secreto de destino debe ser propietario de ese schema y tener permiso `CREATE` sobre la base de datos.
 - **Recursos de red etiquetados para el NAT efímero** (solo si usas `preparar_red`/`limpiar_red`): las VPCs de los tenants no tienen NAT gateway permanente (coste fijo de ~35 $/mes), por lo que la Action crea y destruye uno por ejecución. La infraestructura base (creada por terraform, fuera de esta Action) debe exponer, etiquetados con `dbdt:scope=<network_scope>`:
   - La **route table de la subnet privada del runner**, con la tag `dbdt:role=runner-rt`.
   - La **subnet pública donde vivirá el NAT**, con la tag `dbdt:role=nat-subnet`.
@@ -83,7 +86,10 @@ En flujos multi-cuenta, el job de `extraer` debe correr en el runner de CodeBuil
 
 La Action instala sus dependencias automáticamente (`jq`, `gzip`, `curl`, `unzip` y AWS CLI v2), detectando el gestor de paquetes del runner: `apt-get` en Ubuntu (GitHub-hosted o imagen standard de CodeBuild) o `dnf` en Amazon Linux de CodeBuild. Si no encuentra ninguno de los dos, falla con un mensaje claro.
 
-El **cliente MySQL** solo se instala en los modos que tocan la base de datos (`extraer` y `restaurar`): paquete `mysql-client` con `apt-get` o `mariadb105` con `dnf`.
+El **cliente de base de datos** no forma parte de esa instalación base: lo instala `entrypoint.sh` bajo demanda, solo en los modos que tocan la base de datos (`extraer` y `restaurar`), según el motor declarado en el secreto y solo si el runner no lo trae ya:
+
+- **MySQL/MariaDB**: paquete `mysql-client` con `apt-get` o `mariadb105` con `dnf`.
+- **PostgreSQL**: `psql`/`pg_dump` de la **misma versión mayor que el servidor** (paquete `postgresql-client-NN` del repositorio oficial PGDG con `apt-get`, o `postgresqlNN` con `dnf`). Si no se consigue esa versión se usa el cliente disponible en el runner: la Action **aborta** si es más antiguo que el servidor (`pg_dump` no puede volcarlo) y **avisa** si es más nuevo (el dump podría no restaurarse en un servidor de versión anterior).
 
 ---
 
@@ -94,7 +100,7 @@ El **cliente MySQL** solo se instala en los modos que tocan la base de datos (`e
 Usa la tag flotante de la minor, que recibe los parches sin tener que abrir un PR por cada uno (ver «Despliegue»):
 
 ~~~yaml
-uses: Griddo-infra/gha-grd-dbdt@v0.7
+uses: Griddo-infra/gha-grd-dbdt@v0.8
 ~~~
 
 ### Ejemplo mínimo ###
@@ -110,7 +116,7 @@ Un paso de extracción, después de asumir el rol de la cuenta origen:
 
 - name: Volcado RDS
   id: dump
-  uses: Griddo-infra/gha-grd-dbdt@v0.7
+  uses: Griddo-infra/gha-grd-dbdt@v0.8
   with:
     mode: extraer
     secret_origin: ${{ secrets.SECRET_NAME_STG }}
@@ -132,30 +138,57 @@ En este [enlace](example.md) se encuentra un ejemplo completo del workflow tal y
 ### Modo `extraer` ###
 
   1. Usa las credenciales del rol que el workflow ha asumido en la cuenta origen.
-  2. Recupera las credenciales y detalles de conexión desde Secrets Manager.
-  3. Comprueba la conectividad de red con el endpoint (test TCP al puerto 3306, timeout 10s); si el runner no alcanza la base, aborta indicando que debe ejecutarse en un runner de CodeBuild dentro de la VPC.
-  4. Realiza `mysqldump` de la base de datos ignorando las tablas `revisions`, `log_alerts`, `migrations`, `distributor_cache` y `distributor_cache_structured_data`.
-  5. Comprime el dump en Gzip.
-  6. Sube el archivo al bucket S3 con el nombre `dump_<timestamp>.sql.gz`.
-  7. Genera una URL pre-firmada (válida durante `ttl` segundos).
-  8. Devuelve la URL en el output `presigned_url`.
+  2. Recupera las credenciales y detalles de conexión desde Secrets Manager, incluidos el motor (`engine`, por defecto `mysql`) y el puerto (`port`, por defecto 3306 en MySQL/MariaDB y 5432 en PostgreSQL). Si el motor declarado no está soportado, aborta.
+  3. Exige que el secreto de origen tenga `s3_bucket`; si falta, aborta antes de conectarse a la base de datos.
+  4. Comprueba la conectividad de red con el endpoint (test TCP al puerto de la base de datos, timeout 10s); si el runner no alcanza la base, aborta indicando que debe ejecutarse en un runner de CodeBuild dentro de la VPC.
+  5. Instala el cliente de base de datos del motor si el runner no lo tiene (en PostgreSQL, de la misma versión mayor que el servidor).
+  6. Genera el dump según el motor:
+     - **MySQL/MariaDB**: `mysqldump` de la base de datos ignorando las tablas `revisions`, `log_alerts`, `migrations`, `distributor_cache` y `distributor_cache_structured_data`.
+     - **PostgreSQL**: `pg_dump` en SQL plano del **schema de la aplicación** (el que se llama igual que la base de datos; si no existe, aborta), sin propietarios ni privilegios (`--no-owner --no-privileges`) e incluyendo los `CREATE EXTENSION`. Las tablas `revisions`, `log_alerts`, `distributor_cache` y `distributor_cache_structured_data` viajan **solo con su estructura, sin datos**; `migrations` **sí viaja con sus datos**. El dump empieza con dos líneas de metadatos (`-- dbdt:engine=postgres` y `-- dbdt:schema=<nombre>`); la restauración lee de ahí el nombre del schema.
+  7. Comprime el dump en Gzip.
+  8. Sube el archivo al bucket S3 con el nombre `dump_<timestamp>.sql.gz`.
+  9. Genera una URL pre-firmada (válida durante `ttl` segundos).
+  10. Devuelve la URL en el output `presigned_url`.
 
 ### Modo `restaurar` ###
 
   1. Usa las credenciales del rol que el workflow ha asumido en la cuenta destino.
   2. Valida que el secreto de destino **no** corresponda a un entorno `*_pro` (si lo es, aborta).
   3. Valida que `presigned_url` no llegue vacía (si lo está, aborta antes de tocar la base de datos).
-  4. Recupera credenciales y detalles de conexión del destino desde Secrets Manager (incluyendo `s3_bucket` si está presente).
+  4. Recupera credenciales y detalles de conexión del destino desde Secrets Manager, incluidos el motor (`engine`), el puerto (`port`) y `s3_bucket` si está presente. Si el motor declarado no está soportado, aborta.
   5. Descarga el dump desde la URL presignada y lo descomprime.
-  6. Comprueba la conectividad de red con el endpoint destino (test TCP al puerto 3306, timeout 10s); si el runner no alcanza la base, aborta indicando que debe ejecutarse en un runner de CodeBuild dentro de la VPC.
-  7. 🛟 **Backup pre-restauración** (si `backup_before_restore=true`, valor por defecto):
-     - Exige que el secreto de destino tenga `s3_bucket`; si falta, aborta **antes** de tocar la base de datos.
-     - Realiza `mysqldump` completo de la base destino y lo comprime con Gzip.
-     - Lo sube al bucket S3 del destino con el nombre `backup_pre_restore_<timestamp>.sql.gz`.
-     - Genera una URL pre-firmada del backup y la expone en el output `backup_presigned_url`.
-  8. Extrae del destino los valores a preservar: `domain_url` por `domain_slug` de la tabla `domains`, y credenciales (`email`, `password`) del usuario `Administrator` y de los usuarios marcados como `bot`.
-  9. Restaura el dump del origen sobre la base destino.
-  10. Reaplica las sentencias preservadas en el paso 8 (sobrescribiendo lo que el dump pudiera haber traído).
+  6. **Verificación cruzada de motor**: detecta el tipo de dump por su cabecera y aborta, antes de conectarse a la base de datos, si el dump y el destino no son del mismo motor (un destino PostgreSQL solo acepta dumps reconocidos como de PostgreSQL; un destino MySQL/MariaDB rechaza los dumps de PostgreSQL).
+  7. Comprueba la conectividad de red con el endpoint destino (test TCP al puerto de la base de datos, timeout 10s); si el runner no alcanza la base, aborta indicando que debe ejecutarse en un runner de CodeBuild dentro de la VPC.
+  8. Instala el cliente de base de datos del motor si el runner no lo tiene (en PostgreSQL, de la misma versión mayor que el servidor).
+  9. Solo en **PostgreSQL**, comprobaciones previas sobre el schema:
+     - Determina el schema que trae el dump (metadato `-- dbdt:schema` o, en dumps hechos a mano, su primera sentencia `CREATE SCHEMA`); si no puede determinarlo, aborta. El schema de destino es el que se llama igual que la base de datos de destino.
+     - Si el destino ya tiene su schema, **avisa** (sin abortar) de los roles distintos del que restaura que tienen permisos sobre él: esos `GRANT` se pierden al recrear el schema y hay que reaplicarlos después.
+     - Si el destino **aún no tiene** su schema (base recién creada), no hay nada que respaldar ni preservar: se omiten el backup del paso 10 (no se exporta `backup_presigned_url`, aunque la exigencia de `s3_bucket` se mantiene) y el paso 11.
+     - Si el schema del dump se llama distinto al de destino y el destino ya tiene un schema con el nombre que trae el dump, **aborta**: la restauración necesita ese nombre libre.
+  10. 🛟 **Backup pre-restauración** (si `backup_before_restore=true`, valor por defecto):
+      - Exige que el secreto de destino tenga `s3_bucket`; si falta, aborta **antes** de tocar la base de datos.
+      - Genera un dump completo del destino y lo comprime con Gzip: `mysqldump` de la base de datos en MySQL/MariaDB, o `pg_dump` del schema de destino (con todas sus tablas y datos) en PostgreSQL. En ambos casos es restaurable con la propia Action.
+      - Lo sube al bucket S3 del destino con el nombre `backup_pre_restore_<timestamp>.sql.gz`.
+      - Genera una URL pre-firmada del backup y la expone en el output `backup_presigned_url`.
+  11. Extrae del destino los valores a preservar: `domain_url` por `domain_slug` de la tabla `domains`, y credenciales (`email`, `password`) del usuario `Administrator` y de los usuarios marcados como `bot`.
+  12. Restaura el dump del origen según el motor:
+      - **MySQL/MariaDB**: aplica el dump sobre la base destino y, a continuación, reaplica las sentencias preservadas en el paso 11 (sobrescribiendo lo que el dump pudiera haber traído).
+      - **PostgreSQL**: restauración **atómica en una única transacción** (`psql --single-transaction` con `ON_ERROR_STOP` y `lock_timeout` de 120s): `DROP SCHEMA <destino> CASCADE` → carga del dump → `ALTER SCHEMA ... RENAME` si el schema del origen se llama distinto al de destino (p. ej. `web_pro` → `web_pre`) → reaplicación de los valores preservados en el paso 11. Si algo falla, la transacción se revierte y el destino queda intacto. El destino queda como **copia exacta** del schema del origen: las tablas que solo existían en el destino desaparecen.
+
+### Diferencias de comportamiento por motor ###
+
+| Aspecto                                         | MySQL / MariaDB                                       | PostgreSQL                                                   |
+| ----------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------ |
+| Qué se vuelca                                   | La base de datos (`mysqldump`)                        | El schema llamado igual que la base de datos (`pg_dump`)     |
+| `revisions`, `log_alerts`, `distributor_cache*` | No viajan en el dump                                  | Viaja su estructura, sin datos                               |
+| `migrations`                                    | No viaja: el destino conserva la suya                 | Viaja con sus datos                                          |
+| Restauración                                    | Aplica el dump y después los valores preservados      | Reemplaza el schema entero en una única transacción          |
+| Tablas que solo existían en el destino          | Se conservan                                          | Desaparecen: el destino queda como copia exacta del origen   |
+| Nombre distinto en origen y destino             | Indiferente (el dump no lleva el nombre de la base)   | El schema se renombra al de destino dentro de la transacción |
+| Si la restauración falla a mitad                | El destino puede quedar a medias (recurrir al backup) | El destino queda intacto                                     |
+| Puerto por defecto                              | `3306`                                                | `5432`                                                       |
+
+`migrations` viaja con datos en PostgreSQL de forma deliberada: como la restauración reemplaza el schema entero, el historial de migraciones debe corresponder al esquema restaurado.
 
 ### Modo `preparar_red` ###
 
@@ -253,19 +286,45 @@ Cada base de datos requiere un secreto con este **formato JSON**:
   "username": "admin",
   "password": "supersecreto",
   "database": "nombre_base",
+  "engine": "mysql",
+  "port": 3306,
   "db_instance_identifier": "mi-base-id",
   "s3_bucket": "mi-bucket-s3"
 }
 ~~~
 
-| Campo                   | Descripción                                                                                    |
-| ----------------------- | ---------------------------------------------------------------------------------------------- |
-| `endpoint`              | Endpoint DNS de la base RDS                                                                    |
-| `username`              | Usuario con permisos de lectura y escritura                                                    |
-| `password`              | Contraseña del usuario                                                                         |
-| `database`              | Nombre de la base de datos                                                                     |
-| `db_instance_identifier`| **Ya no es necesario**: la Action no lo lee. Puede conservarse en el secreto por compatibilidad |
-| `s3_bucket`             | Bucket S3 destino del dump                                                                     |
+| Campo                    | Descripción                                                                                          |
+| ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `endpoint`               | Endpoint DNS de la base RDS                                                                          |
+| `username`               | Usuario con permisos de lectura y escritura                                                          |
+| `password`               | Contraseña del usuario                                                                               |
+| `database`               | Nombre de la base de datos                                                                           |
+| `engine`                 | **Opcional**. Motor de la base de datos: `mysql` (valor por defecto si falta) o `postgres`           |
+| `port`                   | **Opcional**. Puerto de la base de datos. Por defecto `3306` en MySQL/MariaDB y `5432` en PostgreSQL |
+| `db_instance_identifier` | **Ya no es necesario**: la Action no lo lee. Puede conservarse en el secreto por compatibilidad      |
+| `s3_bucket`              | Bucket S3 donde se suben el dump (origen) y el backup pre-restauración (destino)                     |
+
+Sobre el campo `engine`:
+
+- Admite los nombres de motor de RDS, sin distinguir mayúsculas: `mysql`, `mariadb` y `aurora-mysql` se tratan como **MySQL/MariaDB**; `postgres`, `postgresql` y `aurora-postgresql` como **PostgreSQL**. Cualquier otro valor aborta la ejecución.
+- Si el secreto no lo trae se asume `mysql`: los secretos anteriores al soporte de PostgreSQL no necesitan cambios.
+- El terraform de la infraestructura base (fuera de esta Action) rellena `engine` y `port` automáticamente a partir de la instancia RDS.
+
+En **PostgreSQL**, la Action trabaja sobre el **schema de la aplicación**, que es el que se llama igual que la base de datos (`database`): así lo crea la API de Griddo. Ejemplo de secreto:
+
+~~~json
+{
+  "endpoint": "mi-base.abcdefghijk.eu-south-2.rds.amazonaws.com",
+  "username": "admin",
+  "password": "supersecreto",
+  "database": "nombre_base",
+  "engine": "postgres",
+  "port": 5432,
+  "s3_bucket": "mi-bucket-s3"
+}
+~~~
+
+El secreto de origen **debe** incluir `s3_bucket` (sin él `extraer` aborta); el de destino lo necesita cuando `backup_before_restore=true`.
 
 ---
 
@@ -320,9 +379,37 @@ git push origin v0.8
 
 GitHub descarta los outputs de job que contienen secretos, y la URL pre-firmada incluye credenciales. Pásala entre jobs como artefacto (ver [example.md](example.md)).
 
-### No hay conectividad con el endpoint (puerto 3306) ###
+### No hay conectividad con el endpoint de la base de datos ###
 
-El job tiene que ejecutarse en un runner de CodeBuild dentro de la VPC del RDS, y el security group del RDS debe permitir el puerto 3306 desde el security group del runner.
+El job tiene que ejecutarse en un runner de CodeBuild dentro de la VPC del RDS, y el security group del RDS debe permitir el puerto de la base de datos (3306 en MySQL/MariaDB, 5432 en PostgreSQL, o el `port` del secreto) desde el security group del runner. El mensaje de error indica el `endpoint:puerto` que se ha probado.
+
+### La Action aborta con «motor no soportado en el secreto» ###
+
+El campo `engine` del secreto tiene un valor que la Action no reconoce. Los valores admitidos están en «Secretos en AWS Secrets Manager»; si el campo falta se asume `mysql`.
+
+### `restaurar` aborta porque el dump y el destino son de motores distintos ###
+
+Origen y destino deben usar el mismo motor de base de datos. Revisa el campo `engine` del secreto de destino (si falta se asume `mysql`) y que la URL presignada corresponde al dump que quieres restaurar. Un destino PostgreSQL solo acepta dumps de `pg_dump` en SQL plano.
+
+### `extraer` aborta en PostgreSQL porque la base de datos no tiene el schema ###
+
+La Action vuelca el schema que se llama igual que la base de datos (campo `database` del secreto). Si la base no tiene un schema con ese nombre, no hay nada que volcar: revisa el campo `database`.
+
+### `restaurar` no puede determinar el schema que contiene el dump (PostgreSQL) ###
+
+La Action lee el nombre del schema del metadato `-- dbdt:schema=<nombre>`, que debe estar en las primeras 20 líneas del dump, o, si falta, de su primera sentencia `CREATE SCHEMA`. Los dumps generados con `extraer` siempre llevan el metadato; un dump hecho a mano debe incluir una de las dos cosas.
+
+### `restaurar` aborta porque el destino ya tiene un schema con el nombre que trae el dump (PostgreSQL) ###
+
+Cuando el schema del origen se llama distinto al de destino, la restauración carga el dump con su nombre original y después lo renombra al de destino, por lo que ese nombre tiene que estar libre en la base de datos de destino.
+
+### `restaurar` avisa de roles que perderán sus permisos (PostgreSQL) ###
+
+Es un aviso, no un error: la restauración recrea el schema de destino y los `GRANT` de otros roles sobre él no sobreviven. El aviso lista los roles afectados; reaplica sus `GRANT` después de la restauración.
+
+### El cliente PostgreSQL no es de la misma versión que el servidor ###
+
+La Action intenta instalar `psql`/`pg_dump` de la misma versión mayor que el servidor. Si no lo consigue usa el cliente disponible en el runner: si es **más antiguo** que el servidor, aborta (`pg_dump` no puede volcarlo); si es **más nuevo**, solo avisa de que el dump puede no restaurarse en un servidor de versión anterior. Revisa en el log por qué falló la instalación del paquete (`postgresql-client-NN` con `apt-get`, `postgresqlNN` con `dnf`) o usa una imagen de runner que ya traiga ese cliente.
 
 ### `preparar_red` no encuentra la route table o la subnet del NAT ###
 
@@ -348,17 +435,22 @@ La política de seguridad del repo está en [SECURITY.md](SECURITY.md).
 
 - ✅ **No se permiten restauraciones en entornos de producción** (`*_pro`), están bloqueadas por defecto.
 - ✅ **Red de seguridad antes de restaurar**: por defecto (`backup_before_restore=true`) se genera y sube a S3 un backup completo del destino **antes** de aplicar el dump, y se expone en el output `backup_presigned_url` para una eventual reversión. Si el secreto de destino no tiene `s3_bucket`, la Action **aborta antes de tocar la base de datos**.
-- ✅ Se **preservan automáticamente** valores críticos del destino que no deben ser sobreescritos por el dump del origen: `domain_url` por `domain_slug` y credenciales (`email`, `password`) de `Administrator` y de los usuarios `bot`.
+- ✅ Se **preservan automáticamente** valores críticos del destino que no deben ser sobreescritos por el dump del origen: `domain_url` por `domain_slug` y credenciales (`email`, `password`) de `Administrator` y de los usuarios `bot`. Funciona igual en MySQL/MariaDB y en PostgreSQL.
+- ✅ **Verificación cruzada de motor**: antes de conectarse al destino se comprueba que el dump y la base de destino son del mismo motor; si no coinciden, la Action aborta sin tocar nada.
+- ✅ **Restauración atómica en PostgreSQL**: el reemplazo del schema, la carga del dump, el renombrado y la reaplicación de los valores preservados ocurren en una única transacción; si algo falla, el destino queda exactamente como estaba.
 - ✅ El **acceso mediante OIDC** está limitado a los repositorios configurados.
 - ✅ Se usa un **bucket S3 dedicado** a estos backups en la cuenta de origen, con ciclo de vida de objetos.
 - ✅ El **rol asumido en AWS tiene limitaciones** sobre lo que puede hacer y a lo que puede acceder dentro de la cuenta.
 - ✅ **No se almacenan credenciales** en código fuente.
 - ✅ Los **secretos del repositorio no se exponen** en la salida de la Action ni en los logs.
 - ✅ **Los volcados quedan en S3** solo durante el tiempo definido por el TTL y **máximo por 24 horas**.
-- ✅ **La Action no modifica security groups**: las instancias RDS son privadas y el acceso de red es responsabilidad de la infraestructura (runner de CodeBuild asociado a las subnets privadas de la VPC + regla estática de 3306 desde el security group del runner). No existen reglas dinámicas que puedan quedar residuales.
-- ✅ **Comprobación previa de conectividad**: antes de tocar la base de datos se verifica el acceso TCP al endpoint (puerto 3306) y se aborta con un mensaje claro si el runner no tiene conectividad.
+- ✅ **La Action no modifica security groups**: las instancias RDS son privadas y el acceso de red es responsabilidad de la infraestructura (runner de CodeBuild asociado a las subnets privadas de la VPC + regla estática del puerto de la base de datos, 3306 o 5432 según el motor, desde el security group del runner). No existen reglas dinámicas que puedan quedar residuales.
+- ✅ **Comprobación previa de conectividad**: antes de tocar la base de datos se verifica el acceso TCP al endpoint (puerto del motor: 3306 en MySQL/MariaDB, 5432 en PostgreSQL, o el `port` del secreto) y se aborta con un mensaje claro si el runner no tiene conectividad.
 - ✅ **NAT efímero, no permanente**: las VPCs no necesitan un NAT gateway fijo (~35 $/mes); la Action lo crea y destruye por ejecución (coste aproximado de 0,05-0,10 $ por NAT y ejecución, al facturarse por hora; coste fijo mensual ≈ 0). Todos los recursos que crea (NAT gateway y Elastic IP) quedan etiquetados con `dbdt:managed=true` y `dbdt:scope=<network_scope>`, de forma que son identificables y `limpiar_red` solo borra lo que la Action gestiona.
 - ✅ Los ficheros locales se eliminan y los runners son efímeros.
+
+> [!WARNING]
+> **En PostgreSQL la restauración reemplaza el schema entero**: las tablas que solo existían en el destino desaparecen, y los `GRANT` de otros roles sobre el schema se pierden (la Action avisa de qué roles son para reaplicarlos después). El backup pre-restauración permite revertir.
 
 > [!WARNING]
 > **Riesgo conocido del NAT efímero**: si el workflow se cancela y el job de limpieza no llega a ejecutarse, el NAT queda vivo (y facturando) hasta que alguien lo borre. Mitígalo ejecutando `limpiar_red` en un job final con `if: always()`; en el peor caso, las tags `dbdt:*` permiten localizar y eliminar los recursos huérfanos a mano (o relanzando `limpiar_red`).
@@ -383,4 +475,4 @@ La política de seguridad del repo está en [SECURITY.md](SECURITY.md).
 ## 👤 Autor ##
 
 - ✍️ Equipo de Infra Griddo (OJRR) - Con asistencia de Claude
-- 📅 Última actualización: Noviembre 2026
+- 📅 Última actualización: Diciembre 2026

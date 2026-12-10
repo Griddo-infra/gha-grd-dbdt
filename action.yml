@@ -1,5 +1,5 @@
 name: 'Volcado y restauración de RDS'
-description: 'Volcado y restauración de MySQL/MariaDB RDS a través de Secrets Manager y S3'
+description: 'Volcado y restauración de RDS MySQL/MariaDB y PostgreSQL a través de Secrets Manager y S3'
 author: 'Orencio Ramírez'
 inputs:
   mode:
@@ -47,15 +47,10 @@ runs:
     # en el texto del script: un valor con comillas o $(...) no puede ejecutar nada.
     - name: Instalar Dependencias
       shell: bash
-      env:
-        DBDT_MODE: ${{ inputs.mode }}
       run: |
         # Soporta runners Ubuntu (GitHub-hosted / CodeBuild standard) y Amazon Linux (CodeBuild amazonlinux)
-        # El cliente MySQL solo hace falta en los modos que tocan la base de datos
-        case "$DBDT_MODE" in
-          extraer|restaurar) MYSQL_APT="mysql-client"; MYSQL_DNF="mariadb105" ;;
-          *) MYSQL_APT=""; MYSQL_DNF="" ;;
-        esac
+        # Aquí solo van las utilidades base: el cliente de base de datos (MySQL o PostgreSQL)
+        # lo instala entrypoint.sh según el motor declarado en el secreto, y solo si falta
         if command -v apt-get >/dev/null 2>&1; then
           # apt-get update puede fallar por mirrors transitoriamente rotos de repos
           # de la imagen base que no usamos (ej. packages.mozilla.org a mitad de sync):
@@ -69,9 +64,9 @@ runs:
           if [ "$actualizado" = false ]; then
             echo "⚠️ apt-get update no se recuperó; se intenta instalar con los índices disponibles"
           fi
-          sudo apt-get install -y jq gzip curl unzip $MYSQL_APT
+          sudo apt-get install -y jq gzip curl unzip
         elif command -v dnf >/dev/null 2>&1; then
-          sudo dnf install -y jq gzip curl unzip $MYSQL_DNF
+          sudo dnf install -y jq gzip curl unzip
         else
           echo "❌ Gestor de paquetes no soportado (se esperaba apt-get o dnf)"
           exit 1
