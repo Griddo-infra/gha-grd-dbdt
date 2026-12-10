@@ -337,10 +337,10 @@ modo_restaurar() {
   echo ""
   echo "💾 Guardando valores a preservar del destino..."
   echo "   • Extrayendo domain_url de tabla domains..."
-  mysql -h "$ENDPOINT_DEST" -u "$USERNAME_DEST" -p"$PASSWORD_DEST" "$DATABASE_DEST" -B -N -e \
+  mysql -h "$ENDPOINT_DEST" -u "$USERNAME_DEST" -p"$PASSWORD_DEST" "$DATABASE_DEST" -B -N --raw -e \
     "SELECT CONCAT('UPDATE domains SET domain_url = ', QUOTE(domain_url), ' WHERE domain_slug = ', QUOTE(domain_slug), ';') FROM domains WHERE domain_slug IS NOT NULL AND domain_url IS NOT NULL;" >> "$PRESERVE_SQL"
   echo "   • Extrayendo credenciales de Administrator y bots..."
-  mysql -h "$ENDPOINT_DEST" -u "$USERNAME_DEST" -p"$PASSWORD_DEST" "$DATABASE_DEST" -B -N -e \
+  mysql -h "$ENDPOINT_DEST" -u "$USERNAME_DEST" -p"$PASSWORD_DEST" "$DATABASE_DEST" -B -N --raw -e \
     "SELECT CONCAT('UPDATE user SET email = ', IFNULL(QUOTE(email), 'NULL'), ', password = ', IFNULL(QUOTE(password), 'NULL'), ' WHERE name = ''Administrator'';') FROM user WHERE name = 'Administrator';
      SELECT CONCAT('UPDATE user SET email = ', IFNULL(QUOTE(email), 'NULL'), ', password = ', IFNULL(QUOTE(password), 'NULL'), ' WHERE bot = 1;') FROM user WHERE bot = 1;" >> "$PRESERVE_SQL"
   echo "✅ Valores preservados guardados ($(wc -l < "$PRESERVE_SQL") sentencias)"
