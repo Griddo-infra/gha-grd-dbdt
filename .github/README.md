@@ -143,7 +143,7 @@ En este [enlace](example.md) se encuentra un ejemplo completo del workflow tal y
   4. Comprueba la conectividad de red con el endpoint (test TCP al puerto de la base de datos, timeout 10s); si el runner no alcanza la base, aborta indicando que debe ejecutarse en un runner de CodeBuild dentro de la VPC.
   5. Instala el cliente de base de datos del motor si el runner no lo tiene (en PostgreSQL, de la misma versión mayor que el servidor).
   6. Genera el dump según el motor:
-     - **MySQL/MariaDB**: `mysqldump` de la base de datos ignorando las tablas `revisions`, `log_alerts`, `migrations`, `distributor_cache` y `distributor_cache_structured_data`.
+     - **MySQL/MariaDB**: `mysqldump` de la base de datos en **dos pasadas** sobre el mismo fichero. La primera vuelca la estructura y los datos de todas las tablas salvo `revisions`, `log_alerts`, `distributor_cache` y `distributor_cache_structured_data`; la segunda, con `--no-data`, añade al final **solo la estructura, sin datos**, de esas cuatro (las que existan en el origen: si falta alguna, se omite sin error). `migrations` **sí viaja con sus datos**.
      - **PostgreSQL**: `pg_dump` en SQL plano del **schema de la aplicación** (el que se llama igual que la base de datos; si no existe, aborta), sin propietarios ni privilegios (`--no-owner --no-privileges`) e incluyendo los `CREATE EXTENSION`. Las tablas `revisions`, `log_alerts`, `distributor_cache` y `distributor_cache_structured_data` viajan **solo con su estructura, sin datos**; `migrations` **sí viaja con sus datos**. El dump empieza con dos líneas de metadatos (`-- dbdt:engine=postgres` y `-- dbdt:schema=<nombre>`); la restauración lee de ahí el nombre del schema.
   7. Comprime el dump en Gzip.
   8. Sube el archivo al bucket S3 con el nombre `dump_<timestamp>.sql.gz`.
@@ -172,7 +172,7 @@ En este [enlace](example.md) se encuentra un ejemplo completo del workflow tal y
       - Genera una URL pre-firmada del backup y la expone en el output `backup_presigned_url`.
   11. Extrae del destino los valores a preservar: `domain_url` por `domain_slug` de la tabla `domains`, y credenciales (`email`, `password`) del usuario `Administrator` y de los usuarios marcados como `bot`.
   12. Restaura el dump del origen según el motor:
-      - **MySQL/MariaDB**: aplica el dump sobre la base destino y, a continuación, reaplica las sentencias preservadas en el paso 11 (sobrescribiendo lo que el dump pudiera haber traído).
+      - **MySQL/MariaDB**: aplica el dump sobre la base destino y, a continuación, reaplica las sentencias preservadas en el paso 11 (sobrescribiendo lo que el dump pudiera haber traído). Las tablas que trae el dump se recrean con el esquema del origen (las que viajan sin datos quedan **vacías**); las tablas que solo existían en el destino se conservan.
       - **PostgreSQL**: restauración **atómica en una única transacción** (`psql --single-transaction` con `ON_ERROR_STOP` y `lock_timeout` de 120s): `DROP SCHEMA <destino> CASCADE` → carga del dump → `ALTER SCHEMA ... RENAME` si el schema del origen se llama distinto al de destino (p. ej. `web_pro` → `web_pre`) → reaplicación de los valores preservados en el paso 11. Si algo falla, la transacción se revierte y el destino queda intacto. El destino queda como **copia exacta** del schema del origen: las tablas que solo existían en el destino desaparecen.
 
 ### Diferencias de comportamiento por motor ###
@@ -180,15 +180,18 @@ En este [enlace](example.md) se encuentra un ejemplo completo del workflow tal y
 | Aspecto                                         | MySQL / MariaDB                                       | PostgreSQL                                                   |
 | ----------------------------------------------- | ----------------------------------------------------- | ------------------------------------------------------------ |
 | Qué se vuelca                                   | La base de datos (`mysqldump`)                        | El schema llamado igual que la base de datos (`pg_dump`)     |
-| `revisions`, `log_alerts`, `distributor_cache*` | No viajan en el dump                                  | Viaja su estructura, sin datos                               |
-| `migrations`                                    | No viaja: el destino conserva la suya                 | Viaja con sus datos                                          |
+| `revisions`, `log_alerts`, `distributor_cache*` | Viaja su estructura, sin datos                        | Viaja su estructura, sin datos                               |
+| `migrations`                                    | Viaja con sus datos                                   | Viaja con sus datos                                          |
 | Restauración                                    | Aplica el dump y después los valores preservados      | Reemplaza el schema entero en una única transacción          |
 | Tablas que solo existían en el destino          | Se conservan                                          | Desaparecen: el destino queda como copia exacta del origen   |
 | Nombre distinto en origen y destino             | Indiferente (el dump no lleva el nombre de la base)   | El schema se renombra al de destino dentro de la transacción |
 | Si la restauración falla a mitad                | El destino puede quedar a medias (recurrir al backup) | El destino queda intacto                                     |
 | Puerto por defecto                              | `3306`                                                | `5432`                                                       |
 
-`migrations` viaja con datos en PostgreSQL de forma deliberada: como la restauración reemplaza el schema entero, el historial de migraciones debe corresponder al esquema restaurado.
+`migrations` viaja con sus datos en ambos motores de forma deliberada: el historial de migraciones debe corresponder al esquema restaurado. Si el destino conservara el suyo, la API de Griddo, al arrancar tras una restauración, daría por aplicadas migraciones que el esquema del origen no tiene, o intentaría repetir otras que sí tiene.
+
+> [!WARNING]
+> **Las tablas que viajan sin datos quedan vacías en el destino**: tras restaurar un dump generado con `extraer`, las tablas `revisions`, `log_alerts`, `distributor_cache` y `distributor_cache_structured_data` que existan en el origen tienen su estructura y ninguna fila, también en MySQL/MariaDB (donde versiones anteriores de la Action no las incluían en el dump y el destino conservaba las suyas, igual que su propia `migrations`). El backup pre-restauración (`backup_before_restore=true`, valor por defecto) es un dump completo del destino y conserva esos datos.
 
 ### Modo `preparar_red` ###
 
@@ -434,7 +437,7 @@ La instalación es tolerante a fallos transitorios de los mirrors: `apt-get upda
 La política de seguridad del repo está en [SECURITY.md](SECURITY.md).
 
 - ✅ **No se permiten restauraciones en entornos de producción** (`*_pro`), están bloqueadas por defecto.
-- ✅ **Red de seguridad antes de restaurar**: por defecto (`backup_before_restore=true`) se genera y sube a S3 un backup completo del destino **antes** de aplicar el dump, y se expone en el output `backup_presigned_url` para una eventual reversión. Si el secreto de destino no tiene `s3_bucket`, la Action **aborta antes de tocar la base de datos**.
+- ✅ **Red de seguridad antes de restaurar**: por defecto (`backup_before_restore=true`) se genera y sube a S3 un backup completo del destino **antes** de aplicar el dump, y se expone en el output `backup_presigned_url` para una eventual reversión. Incluye los datos de las tablas que el dump del origen trae sin datos y que la restauración deja vacías. Si el secreto de destino no tiene `s3_bucket`, la Action **aborta antes de tocar la base de datos**.
 - ✅ Se **preservan automáticamente** valores críticos del destino que no deben ser sobreescritos por el dump del origen: `domain_url` por `domain_slug` y credenciales (`email`, `password`) de `Administrator` y de los usuarios `bot`. Funciona igual en MySQL/MariaDB y en PostgreSQL.
 - ✅ **Verificación cruzada de motor**: antes de conectarse al destino se comprueba que el dump y la base de destino son del mismo motor; si no coinciden, la Action aborta sin tocar nada.
 - ✅ **Restauración atómica en PostgreSQL**: el reemplazo del schema, la carga del dump, el renombrado y la reaplicación de los valores preservados ocurren en una única transacción; si algo falla, el destino queda exactamente como estaba.
