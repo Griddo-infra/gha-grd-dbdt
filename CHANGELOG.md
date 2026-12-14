@@ -6,6 +6,17 @@ El formato sigue [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+### Changed
+
+- MySQL/MariaDB, modo `extraer`: las tablas `revisions`, `log_alerts`, `distributor_cache` y `distributor_cache_structured_data` dejan de omitirse por completo y viajan **solo con su estructura, sin datos**, igual que ya ocurría en PostgreSQL. El dump se genera en dos pasadas de `mysqldump` sobre el mismo fichero: la primera con la estructura y los datos de todas las demás tablas; la segunda, con `--no-data`, añade al final la estructura de esas cuatro (las que existan en el origen: si falta alguna, se omite sin error).
+- **Efecto en el destino**: al restaurar un dump generado con esta versión, todas las tablas del origen quedan con el esquema del origen y esas cuatro tablas quedan **vacías**. El destino **pierde en cada restauración los datos que tuviera en ellas** (antes las conservaba intactas, con su estructura y sus datos). El backup previo a la restauración (`backup_before_restore=true`, valor por defecto) es un `mysqldump` completo del destino y **conserva esos datos**. Las tablas que solo existían en el destino se siguen conservando.
+- Las listas `MYSQL_IGNORED_TABLES` y `PG_DATALESS_TABLES` de `entrypoint.sh` se unifican en un único array `DATALESS_TABLES`: el criterio es ya el mismo en ambos motores. El comportamiento en PostgreSQL no cambia.
+- El modo `restaurar` no cambia: un dump generado con una versión anterior se sigue restaurando igual.
+
+### Fixed
+
+- MySQL/MariaDB: la tabla `migrations` viaja ahora en el dump **con sus datos** (deja de estar excluida, como lo estaba desde la 0.5.1), de modo que el historial de migraciones del destino corresponde al esquema restaurado. Antes el destino conservaba su propia `migrations` y la API de Griddo, al arrancar tras una restauración, daba por aplicadas migraciones que el esquema del origen no tenía, o intentaba repetir otras que sí tenía.
+
 ## [0.8.0] - 2026-12-10
 
 ### Added
