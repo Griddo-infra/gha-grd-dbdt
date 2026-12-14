@@ -40,13 +40,16 @@ clean_up() {
   rm -rf "$TMP_DIR"
 }
 
-# Tablas voluminosas o regenerables que no viajan en el dump del origen.
-#   - MySQL: se omiten por completo (--ignore-table); el destino conserva las suyas.
-#   - PostgreSQL: viaja su estructura pero no sus datos (--exclude-table-data), porque
-#     la restauración reemplaza el schema entero. `migrations` sí viaja con sus datos
-#     para que el historial de migraciones corresponda al esquema restaurado.
-MYSQL_IGNORED_TABLES=(revisions log_alerts migrations distributor_cache distributor_cache_structured_data)
-PG_DATALESS_TABLES=(revisions log_alerts distributor_cache distributor_cache_structured_data)
+# Tablas voluminosas o regenerables cuyos DATOS no viajan en el dump del origen, en
+# ningún motor. Su ESTRUCTURA sí viaja, para que en el destino todas las tablas
+# tengan el esquema del origen:
+#   - MySQL: segundo mysqldump con --no-data, añadido al final del dump.
+#   - PostgreSQL: --exclude-table-data.
+# `migrations` NO está en la lista: viaja con sus datos, porque el historial de
+# migraciones tiene que corresponder al esquema restaurado. Si el destino conservara
+# el suyo, la API daría por aplicadas migraciones que el esquema del origen no tiene
+# (o intentaría repetir otras que sí tiene).
+DATALESS_TABLES=(revisions log_alerts distributor_cache distributor_cache_structured_data)
 
 SUDO=""
 if [[ ${EUID:-$(id -u)} -ne 0 ]] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
@@ -376,7 +379,7 @@ pg_schema_exists() {
 
 # Vuelca el schema de la aplicación (la API de Griddo crea sus tablas en un schema
 # con el nombre de la base de datos). $1 = fichero de salida; $2 = "sin_datos" para
-# omitir los datos de PG_DATALESS_TABLES.
+# omitir los datos de DATALESS_TABLES.
 # --extension='*' (pg_dump >= 14) añade los CREATE EXTENSION que --schema omitiría
 # (p. ej. pgvector instalado en el schema de la aplicación).
 # Las dos primeras líneas son metadatos que lee la restauración (el schema de origen
@@ -387,7 +390,7 @@ dump_postgres() {
   qschema=$(pg_quote_ident "$PG_SCHEMA")
   local args=(--verbose --no-owner --no-privileges --schema="$qschema" --extension='*')
   if [[ "$modo" == "sin_datos" ]]; then
-    for t in "${PG_DATALESS_TABLES[@]}"; do
+    for t in "${DATALESS_TABLES[@]}"; do
       args+=(--exclude-table-data="${qschema}.${t}")
     done
   fi
@@ -455,18 +458,12 @@ modo_extraer() {
       exit 1
     fi
     echo "🗄️  Generando dump SQL con pg_dump (schema \"$PG_SCHEMA\")..."
-    echo "   • Tablas sin datos (solo estructura): ${PG_DATALESS_TABLES[*]}"
+    echo "   • Tablas sin datos (solo estructura): ${DATALESS_TABLES[*]}"
     dump_postgres "$DUMP_FILE" sin_datos
   else
     echo "🗄️  Generando dump SQL con mysqldump..."
-    echo "   • Tablas ignoradas: $(IFS=,; echo "${MYSQL_IGNORED_TABLES[*]}" | sed 's/,/, /g')"
-    local ignore_args=() t
-    for t in "${MYSQL_IGNORED_TABLES[@]}"; do
-      ignore_args+=(--ignore-table="${DB_NAME}.${t}")
-    done
-    mysqldump --verbose --single-transaction --quick --skip-lock-tables --set-gtid-purged=OFF \
-      "${ignore_args[@]}" \
-      -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASS" "$DB_NAME" > "$DUMP_FILE"
+    echo "   • Tablas sin datos (solo estructura): ${DATALESS_TABLES[*]}"
+    dump_mysql "$DUMP_FILE"
   fi
   echo "✅ Dump generado: $(du -h "$DUMP_FILE" | cut -f1)"
 
@@ -491,6 +488,46 @@ modo_extraer() {
   echo "══════════════════════════════════════════════════════════"
   echo "✅ FASE EXTRACCIÓN COMPLETADA"
   echo "══════════════════════════════════════════════════════════"
+}
+
+# Lista (una por línea) las tablas de DATALESS_TABLES que existen en la base de datos
+# de origen: mysqldump aborta si se le pide una tabla que no existe.
+mysql_existing_dataless_tables() {
+  local in_list="" t
+  for t in "${DATALESS_TABLES[@]}"; do
+    in_list+="${in_list:+,}'${t}'"
+  done
+  mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASS" -B -N -e \
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' AND table_name IN (${in_list}) ORDER BY table_name;" "$DB_NAME"
+}
+
+# Vuelca la base de datos de origen en $1, en dos pasadas:
+#   1. Estructura y datos de todas las tablas salvo las de DATALESS_TABLES.
+#   2. Solo la estructura (--no-data) de las de DATALESS_TABLES que existan.
+# Cada pasada lleva su propia cabecera y su pie de mysqldump (FOREIGN_KEY_CHECKS=0
+# durante la carga), así que el fichero concatenado se restaura de una vez.
+dump_mysql() {
+  local out=$1
+  local ignore_args=() dataless=() t
+  for t in "${DATALESS_TABLES[@]}"; do
+    ignore_args+=(--ignore-table="${DB_NAME}.${t}")
+  done
+  mysqldump --verbose --single-transaction --quick --skip-lock-tables --set-gtid-purged=OFF \
+    "${ignore_args[@]}" \
+    -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASS" "$DB_NAME" > "$out"
+
+  local existentes
+  existentes=$(mysql_existing_dataless_tables)
+  while IFS= read -r t; do
+    [[ -n "$t" ]] && dataless+=("$t")
+  done <<< "$existentes"
+  if (( ${#dataless[@]} > 0 )); then
+    echo "   • Añadiendo la estructura (sin datos) de: ${dataless[*]}"
+    mysqldump --verbose --no-data --single-transaction --skip-lock-tables --set-gtid-purged=OFF \
+      -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASS" "$DB_NAME" "${dataless[@]}" >> "$out"
+  else
+    echo "   • Ninguna de las tablas sin datos existe en el origen"
+  fi
 }
 
 # Sentencias UPDATE que reaplican en el destino, tras restaurar, su domain_url por
