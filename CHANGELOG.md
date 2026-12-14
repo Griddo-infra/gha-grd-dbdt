@@ -6,6 +6,8 @@ El formato sigue [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) 
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-14
+
 ### Changed
 
 - MySQL/MariaDB, modo `extraer`: las tablas `revisions`, `log_alerts`, `distributor_cache` y `distributor_cache_structured_data` dejan de omitirse por completo y viajan **solo con su estructura, sin datos**, igual que ya ocurría en PostgreSQL. El dump se genera en dos pasadas de `mysqldump` sobre el mismo fichero: la primera con la estructura y los datos de todas las demás tablas; la segunda, con `--no-data`, añade al final la estructura de esas cuatro (las que existan en el origen: si falta alguna, se omite sin error).
@@ -162,7 +164,8 @@ El formato sigue [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) 
 
 - Primera versión publicada de la Action: modos `extraer` y `restaurar` para volcado/restauración de RDS MySQL/MariaDB entre cuentas AWS vía Secrets Manager y S3, apertura/cierre temporal del security group de la instancia RDS, generación de URL pre-firmada y bloqueo de restauraciones contra entornos `*_pro`.
 
-[Unreleased]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/Griddo-infra/gha-grd-dbdt/compare/v0.6.0...v0.7.0
